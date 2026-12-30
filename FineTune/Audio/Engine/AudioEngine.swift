@@ -48,6 +48,14 @@ final class AudioEngine {
     private var pendingCleanup: [pid_t: Task<Void, Never>] = [:]  // Grace period for stale tap cleanup
     private var staleCleanupTask: Task<Void, Never>?  // Debounced cleanup scheduling
     private var healthMonitorTask: Task<Void, Never>?  // Periodic tap health monitor
+    /// Apps whose tap still has to move to its device in `appDeviceRouting`.
+    private var tapsToMove: Set<pid_t> = []
+    /// Taps whose device disappeared. If it is back before their turn, they still need rebuilding.
+    private var tapsOnLostDevice: Set<pid_t> = []
+    private var tapMoveTask: Task<Void, Never>?
+    /// When each silent app was first seen silent.
+    private var idleTapSince: [pid_t: Date] = [:]
+    private let idleTapSuspendDelay: TimeInterval = 30
     private var tapRecoveryCooldownUntil: [pid_t: Date] = [:]  // Prevents tap recreation thrashing
     private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "FineTune", category: "AudioEngine")
 
@@ -410,7 +418,8 @@ final class AudioEngine {
     /// Every app with a Core Audio process object, streaming or not. Taps are created before
     /// playback and kept through silence: a tap built in response to isRunning always arrives
     /// after the first buffers, which then play unprocessed at full volume (#273).
-    /// Idle taps are cheap because the aggregate waits for audio (kAudioAggregateDeviceTapAutoStartKey).
+    /// Idle taps cost nothing until the app first plays (kAudioAggregateDeviceTapAutoStartKey);
+    /// after that, `suspendIdleTaps` puts them back to sleep.
     private var tappableApps: [AudioApp] {
         processMonitor.activeApps
     }
@@ -959,20 +968,8 @@ final class AudioEngine {
 
         // Switch tap if needed
         guard let targetUID = appDeviceRouting[app.id] else { return }
-        let preferredTapSourceUID = preferredTapSourceDeviceUID(forOutputUIDs: [targetUID], isFollowsDefault: followsDefault.contains(app.id))
-        if let tap = taps[app.id] {
-            Task { [weak self] in
-                guard let self else { return }
-                do {
-                    let profile = self.autoEQProfileForActivation(deviceUID: targetUID)
-                    try await tap.switchDevice(to: targetUID, preferredTapSourceDeviceUID: preferredTapSourceUID, autoEQProfile: profile)
-                    self.applyTapOutputState(to: tap, for: app.id, deviceUIDs: [targetUID])
-                    if profile == nil { self.applyAutoEQToTap(tap) }
-                    self.logger.debug("Switched \(app.name) to device: \(targetUID)")
-                } catch {
-                    self.logger.error("Failed to switch device for \(app.name): \(error.localizedDescription)")
-                }
-            }
+        if taps[app.id] != nil {
+            moveTapsToRoutedDevice([app.id])
         } else {
             ensureTapExists(for: app, deviceUID: targetUID)
         }
@@ -1206,18 +1203,7 @@ final class AudioEngine {
             // If a tap already exists but is on the wrong device (e.g., app reappeared
             // after the default changed while it was absent), switch it.
             if let existingTap = taps[app.id], existingTap.currentDeviceUIDs != [deviceUID] {
-                let preferredSource = preferredTapSourceDeviceUID(forOutputUIDs: [deviceUID], isFollowsDefault: followsDefault.contains(app.id))
-                Task { [weak self] in
-                    guard let self else { return }
-                    do {
-                        let profile = self.autoEQProfileForActivation(deviceUID: deviceUID)
-                        try await existingTap.switchDevice(to: deviceUID, preferredTapSourceDeviceUID: preferredSource, autoEQProfile: profile)
-                        self.applyTapOutputState(to: existingTap, for: app.id, deviceUIDs: [deviceUID])
-                        if profile == nil { self.applyAutoEQToTap(existingTap) }
-                    } catch {
-                        self.logger.error("Failed to re-route \(app.name) to \(deviceUID): \(error.localizedDescription)")
-                    }
-                }
+                moveTapsToRoutedDevice([app.id])
                 appliedPIDs.insert(app.id)
                 continue
             }
@@ -1352,42 +1338,80 @@ final class AudioEngine {
     }
 
     /// Routes all followsDefault apps to the given device UID and switches their taps.
-    /// Early-exits if all apps are already routed to the target (avoids unnecessary tap switches).
     private func routeFollowsDefaultApps(to targetUID: String) {
-        guard !followsDefault.allSatisfy({ appDeviceRouting[$0] == targetUID }) else { return }
-
-        for pid in followsDefault {
+        let misplaced = followsDefault.filter { pid in
+            if appDeviceRouting[pid] != targetUID { return true }
+            guard volumeState.getDeviceSelectionMode(for: pid) == .single, let tap = taps[pid] else { return false }
+            return tap.currentDeviceUIDs != [targetUID]
+        }
+        for pid in misplaced {
             appDeviceRouting[pid] = targetUID
         }
+        moveTapsToRoutedDevice(misplaced)
+    }
 
-        // Switches run one at a time, so audible apps go first. Idle taps move too, or their
-        // next playback would start on the old device; they have no audio to crossfade.
-        var streamingTaps: [(app: AudioApp, tap: any ProcessTapControlling, isIdle: Bool)] = []
-        var idleTaps: [(app: AudioApp, tap: any ProcessTapControlling, isIdle: Bool)] = []
-        for app in tappableApps {
-            guard followsDefault.contains(app.id), let tap = taps[app.id] else { continue }
-            if isStreaming(app) {
-                streamingTaps.append((app, tap, false))
-            } else {
-                idleTaps.append((app, tap, true))
+    /// Moves each app's tap to its device in `appDeviceRouting`.
+    ///
+    /// All single-device moves go through one queue, and the target is read when a move starts.
+    /// With a task per change, a move to the previous device could finish last and leave the tap
+    /// there for good, for example when a USB device drops out and comes straight back.
+    private func moveTapsToRoutedDevice(_ pids: some Sequence<pid_t>) {
+        tapsToMove.formUnion(pids)
+        guard tapMoveTask == nil, !tapsToMove.isEmpty else { return }
+        tapMoveTask = Task { @MainActor [weak self] in
+            while let self, let pid = self.nextTapToMove() {
+                await self.moveTapToRoutedDevice(pid)
             }
+            self?.tapMoveTask = nil
         }
-        let tapsToSwitch = streamingTaps + idleTaps
-        guard !tapsToSwitch.isEmpty else { return }
+    }
 
-        Task { [weak self] in
-            guard let self else { return }
-            let profile = self.autoEQProfileForActivation(deviceUID: targetUID)
-            for (app, tap, isIdle) in tapsToSwitch {
-                do {
-                    let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [targetUID], isFollowsDefault: true)
-                    try await tap.switchDevice(to: targetUID, preferredTapSourceDeviceUID: preferredTapSourceUID, sourceDeviceDead: isIdle, autoEQProfile: profile)
-                    self.applyTapOutputState(to: tap, for: app.id, deviceUIDs: [targetUID])
-                    if profile == nil { self.applyAutoEQToTap(tap) }
-                } catch {
-                    self.logger.error("Failed to switch \(app.name) to \(targetUID): \(error.localizedDescription)")
-                }
-            }
+    /// Audible apps go first: until it is moved, a tap doesn't control its app.
+    private func nextTapToMove() -> pid_t? {
+        let audible = tappableApps.first { tapsToMove.contains($0.id) && isStreaming($0) }
+        guard let pid = audible?.id ?? tapsToMove.first else { return nil }
+        tapsToMove.remove(pid)
+        return pid
+    }
+
+    private func moveTapToRoutedDevice(_ pid: pid_t) async {
+        let lostDevice = tapsOnLostDevice.remove(pid) != nil
+        guard let tap = taps[pid], let targetUID = appDeviceRouting[pid] else { return }
+        if tap.currentDeviceUIDs == [targetUID] {
+            if lostDevice { await rebuildTapInPlace(tap, pid: pid) }
+            return
+        }
+
+        // Nothing to crossfade from when the app is silent or its device is gone
+        let isAudible = tappableApps.contains { $0.id == pid && isStreaming($0) }
+        let sourceIsGone = !tap.currentDeviceUIDs.contains { deviceMonitor.device(for: $0) != nil }
+        let profile = autoEQProfileForActivation(deviceUID: targetUID)
+        do {
+            try await tap.switchDevice(
+                to: targetUID,
+                preferredTapSourceDeviceUID: preferredTapSourceDeviceUID(
+                    forOutputUIDs: [targetUID],
+                    isFollowsDefault: followsDefault.contains(pid)
+                ),
+                sourceDeviceDead: !isAudible || sourceIsGone,
+                autoEQProfile: profile
+            )
+            applyTapOutputState(to: tap, for: pid, deviceUIDs: [targetUID])
+            if profile == nil { applyAutoEQToTap(tap) }
+        } catch {
+            logger.error("Failed to switch \(tap.app.name) to \(targetUID): \(error.localizedDescription), recreating tap")
+            await recreateTap(for: pid)
+        }
+    }
+
+    /// The device came back under the same UID, but the tap still refers to the one that left.
+    private func rebuildTapInPlace(_ tap: any ProcessTapControlling, pid: pid_t) async {
+        do {
+            try await tap.recreateForOutputRateChange()
+            applyTapOutputState(to: tap, for: pid)
+        } catch {
+            logger.error("Failed to rebuild tap for \(tap.app.name): \(error.localizedDescription), recreating tap")
+            await recreateTap(for: pid)
         }
     }
 
@@ -1414,7 +1438,7 @@ final class AudioEngine {
         )
 
         var affectedApps: [AudioApp] = []
-        var singleModeTapsToSwitch: [(tap: any ProcessTapControlling, fallbackUID: String)] = []
+        var singleModeTapsToSwitch: [pid_t] = []
         var multiModeTapsToUpdate: [(tap: any ProcessTapControlling, remainingUIDs: [String])] = []
 
         // Iterate over taps instead of apps - apps list may be empty if disconnected device
@@ -1423,8 +1447,9 @@ final class AudioEngine {
             let app = tap.app
             let mode = getDeviceSelectionMode(for: app)
 
-            // Check if this tap uses the disconnected device
-            guard tap.currentDeviceUIDs.contains(deviceUID) else { continue }
+            // Check if this tap uses the disconnected device, or is on its way there
+            guard tap.currentDeviceUIDs.contains(deviceUID)
+                    || (mode == .single && appDeviceRouting[app.id] == deviceUID) else { continue }
 
             affectedApps.append(app)
 
@@ -1448,29 +1473,18 @@ final class AudioEngine {
                 // Set to follow default in-memory (UI shows "System Audio")
                 // Don't persist - original device preference stays in settings for reconnection
                 followsDefault.insert(app.id)
-                singleModeTapsToSwitch.append((tap: tap, fallbackUID: fallback.uid))
+                singleModeTapsToSwitch.append(app.id)
+                if tap.currentDeviceUIDs.contains(deviceUID) { tapsOnLostDevice.insert(app.id) }
             } else {
                 logger.error("No fallback device available for \(app.name)")
             }
         }
 
         // Execute device switches
-        if !singleModeTapsToSwitch.isEmpty || !multiModeTapsToUpdate.isEmpty {
+        moveTapsToRoutedDevice(singleModeTapsToSwitch)
+        if !multiModeTapsToUpdate.isEmpty {
             Task { [weak self] in
                 guard let self else { return }
-                // Handle single-mode switches — source device is dead, skip crossfade
-                for (tap, fallbackUID) in singleModeTapsToSwitch {
-                    do {
-                        let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [fallbackUID], isFollowsDefault: true)
-                        let profile = self.autoEQProfileForActivation(deviceUID: fallbackUID)
-                        try await tap.switchDevice(to: fallbackUID, preferredTapSourceDeviceUID: preferredTapSourceUID, sourceDeviceDead: true, autoEQProfile: profile)
-                        self.applyTapOutputState(to: tap, for: tap.app.id, deviceUIDs: [fallbackUID])
-                        if profile == nil { self.applyAutoEQToTap(tap) }
-                    } catch {
-                        self.logger.error("Failed to switch \(tap.app.name) to fallback: \(error.localizedDescription)")
-                    }
-                }
-
                 // Handle multi-mode updates (remove disconnected device from aggregate)
                 // Source device is dead, skip crossfade
                 for (tap, remainingUIDs) in multiModeTapsToUpdate {
@@ -1507,7 +1521,7 @@ final class AudioEngine {
         settingsManager.ensureDeviceInPriority(deviceUID)
 
         var affectedApps: [AudioApp] = []
-        var tapsToSwitch: [any ProcessTapControlling] = []
+        var tapsToSwitch: [pid_t] = []
 
         // Iterate over taps for consistency with handleDeviceDisconnected
         for tap in taps.values {
@@ -1528,25 +1542,10 @@ final class AudioEngine {
             appDeviceRouting[app.id] = deviceUID
             // Remove from followsDefault since we're restoring explicit routing
             followsDefault.remove(app.id)
-            tapsToSwitch.append(tap)
+            tapsToSwitch.append(app.id)
         }
 
-        if !tapsToSwitch.isEmpty {
-            Task { [weak self] in
-                guard let self else { return }
-                let profile = self.autoEQProfileForActivation(deviceUID: deviceUID)
-                for tap in tapsToSwitch {
-                    do {
-                        let preferredTapSourceUID = self.preferredTapSourceDeviceUID(forOutputUIDs: [deviceUID], isFollowsDefault: false)
-                        try await tap.switchDevice(to: deviceUID, preferredTapSourceDeviceUID: preferredTapSourceUID, autoEQProfile: profile)
-                        self.applyTapOutputState(to: tap, for: tap.app.id, deviceUIDs: [deviceUID])
-                        if profile == nil { self.applyAutoEQToTap(tap) }
-                    } catch {
-                        self.logger.error("Failed to switch \(tap.app.name) back to \(deviceName): \(error.localizedDescription)")
-                    }
-                }
-            }
-        }
+        moveTapsToRoutedDevice(tapsToSwitch)
 
         // Second pass: restore multi-device apps that had this device in their selection
         var multiModeTapsToUpdate: [any ProcessTapControlling] = []
@@ -1955,6 +1954,7 @@ final class AudioEngine {
                 guard !self.taps.isEmpty else { continue }
 
                 let now = Date()
+                await self.suspendIdleTaps(now: now)
 
                 for (pid, tap) in self.taps {
                     // Skip muted apps — no callbacks while muted isn't a health signal
@@ -1997,6 +1997,23 @@ final class AudioEngine {
         }
     }
 
+    /// Once an app has played, its tap keeps running through silence, and enough of them overload
+    /// coreaudiod. Suspended taps cost nothing and still catch the first buffer of new audio.
+    func suspendIdleTaps(now: Date) async {
+        let streamingPIDs = Set(apps.map(\.id))
+        idleTapSince = idleTapSince.filter { taps[$0.key] != nil && !streamingPIDs.contains($0.key) }
+
+        for (pid, tap) in taps where !streamingPIDs.contains(pid) {
+            let idleSince = idleTapSince[pid] ?? now
+            idleTapSince[pid] = idleSince
+            // Skip taps that are waiting already, and don't touch one that is being moved
+            guard now.timeIntervalSince(idleSince) >= idleTapSuspendDelay,
+                  tapMoveTask == nil,
+                  tap.hasRecentAudioCallback(within: 3.0) else { continue }
+            await tap.suspendUntilAudio()
+        }
+    }
+
     private func stopHealthMonitor() {
         healthMonitorTask?.cancel()
         healthMonitorTask = nil
@@ -2029,8 +2046,12 @@ final class AudioEngine {
             if taps[app.id] != nil {
                 appDeviceRouting[app.id] = deviceUIDs[0]
             }
-        } else if let deviceUID = deviceUIDs.first {
-            ensureTapExists(for: app, deviceUID: deviceUID)
+        } else {
+            // The route may have changed since the old tap was created
+            let routedUID = appDeviceRouting[pid].flatMap { deviceMonitor.device(for: $0)?.uid }
+            if let deviceUID = routedUID ?? deviceUIDs.first {
+                ensureTapExists(for: app, deviceUID: deviceUID)
+            }
         }
 
         // Mark as applied to avoid redundant re-processing in applyPersistedSettings

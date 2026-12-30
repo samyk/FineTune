@@ -787,6 +787,29 @@ final class ProcessTapController: ProcessTapControlling {
         return true
     }
 
+    func suspendUntilAudio() async {
+        guard activated, !isSwitching, let procID = primaryResources.deviceProcID else { return }
+        let aggregateID = primaryResources.aggregateDeviceID
+
+        // Because of kAudioAggregateDeviceTapAutoStartKey, a restarted device waits for tapped
+        // audio again. The round-trip takes tens of milliseconds, so keep it off the main thread.
+        let err = await Task.detached(priority: .utility) {
+            let stopErr = AudioDeviceStop(aggregateID, procID)
+            return stopErr == noErr ? AudioDeviceStart(aggregateID, procID) : stopErr
+        }.value
+
+        guard activated, primaryResources.aggregateDeviceID == aggregateID else { return }
+        guard err == noErr else {
+            // Left as is, the health monitor recreates the tap once the app plays
+            logger.warning("Failed to suspend idle tap for \(self.app.name): \(err)")
+            return
+        }
+        // Not health-check eligible until audio arrives, as after activation
+        _lastRenderHostTime = 0
+        _hasRenderedAudio = false
+        logger.debug("Suspended idle tap for \(self.app.name)")
+    }
+
     /// Refreshes the process tap source (stream-specific ↔ stereo mixdown) without changing
     /// the output device. Used when the system default changes and an explicitly-routed app's
     /// stream-specific tap becomes stale (captures silence on the old default's stream).

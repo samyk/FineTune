@@ -49,6 +49,11 @@ final class RecordingProcessTapController: ProcessTapControlling {
 
     private(set) var app: AudioApp
     var canUpdateProcesses = true
+    var switchDuration: Duration?
+    var failsToSwitch = false
+    var isRendering = false
+    private(set) var suspendCount = 0
+    private(set) var rebuildCount = 0
     private(set) var lastSwitchTreatedSourceAsSilent: Bool?
     private(set) var events: [Event] = []
 
@@ -69,6 +74,11 @@ final class RecordingProcessTapController: ProcessTapControlling {
 
     func activate(initial: TapInitialState) throws {
         events.append(.activate(TapInitialStateSnapshot(initial)))
+    }
+
+    func suspendUntilAudio() async {
+        suspendCount += 1
+        isRendering = false
     }
 
     func invalidate() {
@@ -103,6 +113,10 @@ final class RecordingProcessTapController: ProcessTapControlling {
     }
 
     func switchDevice(to newDeviceUID: String, preferredTapSourceDeviceUID: String?, sourceDeviceDead: Bool, autoEQProfile: AutoEQProfile?) async throws {
+        // Like the real controller: no-op when already there, and the move takes time.
+        guard currentDeviceUIDs != [newDeviceUID] else { return }
+        if let switchDuration { try await Task.sleep(for: switchDuration) }
+        if failsToSwitch { throw CocoaError(.featureUnsupported) }
         currentDeviceUIDs = [newDeviceUID]
         lastSwitchTreatedSourceAsSilent = sourceDeviceDead
     }
@@ -111,10 +125,11 @@ final class RecordingProcessTapController: ProcessTapControlling {
         currentDeviceUIDs = newDeviceUIDs
     }
 
-    func hasRecentAudioCallback(within seconds: Double) -> Bool { false }
+    func hasRecentAudioCallback(within seconds: Double) -> Bool { isRendering }
     func isHealthCheckEligible(minActiveSeconds: Double) -> Bool { false }
 
     func refreshTapSource(_ preferredDeviceUID: String?) async throws {}
+    func recreateForOutputRateChange() async throws { rebuildCount += 1 }
 }
 
 // MARK: - Process monitor stub

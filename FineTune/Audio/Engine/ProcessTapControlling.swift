@@ -20,6 +20,8 @@ protocol ProcessTapControlling: AnyObject, Sendable {
     /// Retargets the live tap at `app`'s current process objects without interrupting audio.
     /// Returns false if the tap could not be updated and must be recreated.
     func updateProcesses(from app: AudioApp) -> Bool
+    /// Stops audio IO until the app next plays. The tap stays in place and starts by itself.
+    func suspendUntilAudio() async
     func invalidate()
     func invalidateAsync() async
     func updateEQSettings(_ settings: EQSettings)
